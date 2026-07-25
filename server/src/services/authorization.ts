@@ -1006,6 +1006,10 @@ export function authorizationService(db: Db) {
       if (input.resource.type !== "issue") {
         return lowTrustDeny("Low-trust issue access is missing an issue resource.");
       }
+      // MEA-1638 / Atlas fail-closed: do NOT company-wide widen issue:comment for
+      // low-trust seats outside their boundary (comment-without-read + write surface).
+      // Low-trust keeps mention-grant only (read+comment coherent). Option 1 is for
+      // ordinary same-company agents in the standard branch below.
       if (input.action === "issue:comment" && input.directParentReportTarget) {
         if (
           input.resource.issueId &&
@@ -1954,7 +1958,16 @@ export function authorizationService(db: Db) {
       });
     }
 
-    if (input.action === "issue:comment" || input.action === "issue:mutate") {
+    // issue:comment is company-wide for same-company agents. Company boundary is
+    // already enforced above. Mutations stay assignee-gated (self / unassigned).
+    if (input.action === "issue:comment") {
+      return allow({
+        action: input.action,
+        reason: "allow_company_agent",
+        explanation: "Allowed because same-company agents may comment on any company issue.",
+      });
+    }
+    if (input.action === "issue:mutate") {
       const resource = input.resource.type === "issue" ? input.resource : null;
       if (resource?.assigneeAgentId === actorAgentId) {
         return allow({
@@ -1970,19 +1983,7 @@ export function authorizationService(db: Db) {
           explanation: "Allowed because the issue has no agent assignee.",
         });
       }
-      if (
-        input.action === "issue:comment" &&
-        resource?.issueId &&
-        await agentHasMentionGrantOnIssue({
-          action: input.action,
-          companyId,
-          issueId: resource.issueId,
-          issueAssigneeAgentId: resource.assigneeAgentId ?? null,
-          actorAgentId,
-        })
-      ) {
-        return allowIssueMentionGrant(input.action);
-      }
+      // Mention grants never widen mutations; no company-wide mutate.
     }
     if (
       input.action === "agent_config:update" &&
