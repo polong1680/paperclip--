@@ -29,7 +29,34 @@ import { logger } from "../middleware/logger.js";
 const UNLOCK_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const UNLOCK_COOKIE = "pc_issue_unlock";
+// The unlock cookie is only ever read by API routes (issue reads + the
+// webauthn endpoints), all mounted under /api. Scope it there instead of "/"
+// so it is not attached to unrelated same-origin requests (static assets, etc.).
+const UNLOCK_COOKIE_PATH = "/api";
 const RP_NAME = "Paperclip";
+
+function parseBooleanEnv(value: string | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
+}
+
+/**
+ * Whether to set the `Secure` flag on the unlock-session cookie.
+ *
+ * `req.protocol` is unreliable behind a TLS-terminating reverse proxy (it
+ * reports "http" unless `trust proxy` is configured), so we drive this from
+ * explicit configuration instead: an explicit override (`WEBAUTHN_COOKIE_SECURE`
+ * / `COOKIE_SECURE`) wins, otherwise default to secure in production. In
+ * development (localhost over http) this stays false so the cookie still works.
+ */
+export function resolveCookieSecure(): boolean {
+  const explicit = process.env.WEBAUTHN_COOKIE_SECURE ?? process.env.COOKIE_SECURE;
+  if (explicit !== undefined && explicit.trim() !== "") {
+    return parseBooleanEnv(explicit);
+  }
+  return process.env.NODE_ENV === "production";
+}
 
 type PendingChallenge = { challenge: string; expiresAt: number };
 type UnlockSession = { userId: string; expiresAt: number };
@@ -89,8 +116,8 @@ function openUnlockSession(req: Request, res: Response, userId: string): number 
   res.cookie(UNLOCK_COOKIE, token, {
     httpOnly: true,
     sameSite: "lax",
-    secure: req.protocol === "https",
-    path: "/",
+    secure: resolveCookieSecure(),
+    path: UNLOCK_COOKIE_PATH,
     maxAge: UNLOCK_TTL_MS,
   });
   return expiresAt;
@@ -99,14 +126,51 @@ function openUnlockSession(req: Request, res: Response, userId: string): number 
 function closeUnlockSession(req: Request, res: Response): void {
   const token = readCookie(req, UNLOCK_COOKIE);
   if (token) unlockSessions.delete(token);
-  res.clearCookie(UNLOCK_COOKIE, { path: "/" });
+  res.clearCookie(UNLOCK_COOKIE, { path: UNLOCK_COOKIE_PATH });
 }
 
-/** RP config derived from the request host (handles localhost, custom hosts). */
-function resolveRp(req: Request): { rpID: string; origin: string } {
+let warnedHeaderDerivedRp = false;
+
+/**
+ * WebAuthn relying-party config (RP ID + origin).
+ *
+ * These MUST NOT be taken from the request Host header / protocol at runtime:
+ * those are client-controlled and using them undermines WebAuthn's phishing
+ * resistance (SimpleWebAuthn explicitly warns against it). We therefore prefer
+ * statically configured `WEBAUTHN_RP_ID` / `WEBAUTHN_ORIGIN`. The request-derived
+ * path remains only as a localhost development convenience and logs a warning if
+ * it is ever hit for a non-local host.
+ */
+export function resolveRp(req: Request): { rpID: string; origin: string } {
+  const configuredRpID = process.env.WEBAUTHN_RP_ID?.trim() || undefined;
+  const configuredOrigin = process.env.WEBAUTHN_ORIGIN?.trim() || undefined;
+
+  if (configuredOrigin) {
+    let originHost: string | undefined;
+    try {
+      originHost = new URL(configuredOrigin).hostname;
+    } catch {
+      originHost = undefined;
+    }
+    return { rpID: configuredRpID ?? originHost ?? configuredOrigin, origin: configuredOrigin };
+  }
+  if (configuredRpID) {
+    // RP ID configured without an explicit origin: reconstruct an https origin
+    // for it rather than trusting the request protocol/host.
+    return { rpID: configuredRpID, origin: `https://${configuredRpID}` };
+  }
+
+  // Development fallback: derive from the request. Safe for localhost only.
   const host = req.get("host") ?? "localhost";
   const rpID = host.split(":")[0] as string;
   const origin = `${req.protocol}://${host}`;
+  if (!warnedHeaderDerivedRp && rpID !== "localhost" && rpID !== "127.0.0.1") {
+    warnedHeaderDerivedRp = true;
+    logger.warn(
+      { host },
+      "issue-lock WebAuthn RP ID/origin derived from the client-controlled Host header; set WEBAUTHN_RP_ID and WEBAUTHN_ORIGIN to statically configured values in non-local deployments",
+    );
+  }
   return { rpID, origin };
 }
 
